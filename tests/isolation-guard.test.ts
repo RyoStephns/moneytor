@@ -42,6 +42,9 @@ const SENSITIVE_TABLES = [
   "transfers",
   "account_adjustments",
   "receivables",
+  "receivable_payments",
+  "debts",
+  "debt_payments",
 ];
 
 const sqlLiterals = extractSqlLiterals(source);

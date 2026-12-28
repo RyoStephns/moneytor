@@ -56,7 +56,7 @@ Requests to `/mcp` without a valid token get `401` with a `WWW-Authenticate` hea
 
 ## Tools
 
-The MCP server exposes tools for transactions, categories, pay-period budgets and templates, accounts, transfers and reconciliation, and receivables (money fronted for others). See `src/mcp.ts` for the full list and descriptions.
+The MCP server exposes tools for transactions, categories, pay-period budgets and templates, accounts, transfers and reconciliation, receivables (money fronted for others), and debts (money the user borrowed). See `src/mcp.ts` for the full list and descriptions.
 
 ## Nginx example
 

@@ -40,6 +40,11 @@ import {
   settleReceivable,
   updateReceivable,
   deleteReceivable,
+  createDebt,
+  listDebts,
+  repayDebt,
+  updateDebt,
+  deleteDebt,
   listAccounts,
   type GroupInput,
   type InputTransaction,
@@ -82,6 +87,11 @@ import {
   markReceivableReimbursedSchema,
   updateReceivableSchema,
   deleteReceivableSchema,
+  addDebtSchema,
+  listDebtsSchema,
+  markDebtRepaidSchema,
+  updateDebtSchema,
+  deleteDebtSchema,
   dashboardLinkSchema,
 } from "./schemas.js";
 import { config } from "./config.js";
@@ -580,6 +590,63 @@ Status: ok = ≤80% used, warning = 81–100%, over = >100%.`,
       annotations: { destructiveHint: true }
     },
     async (input) => jsonResult(await deleteReceivable(userId, input.id))
+  );
+
+  server.registerTool(
+    "add_debt",
+    {
+      title: "Add debt",
+      description: "Record money the user borrowed and must pay back, for example \"I borrowed 500k from Budi\" or a loan from a bank. It raises the balance of the account the money arrived in but is not income, so it never appears in summaries, averages, or budgets. Pass the account it arrived in (a name from list_accounts) or omit it for the default account. When the user pays it back, call mark_debt_repaid, not add_transaction with type expense. This is the opposite of add_receivable, which is money others owe the user.",
+      inputSchema: addDebtSchema
+    },
+    async (input) => jsonResult(await createDebt(userId, input))
+  );
+
+  server.registerTool(
+    "list_debts",
+    {
+      title: "List debts",
+      description: "List money the user still owes (status open, the default), already repaid (settled), or both (all). Each row shows amount, paid, remaining and its payments. Always returns outstanding_total and outstanding_by_creditor, which is who the user still owes how much (counting only what is left on partly repaid rows). Use it to find the id before mark_debt_repaid. Outstanding debts are not subtracted from any account balance.",
+      inputSchema: listDebtsSchema
+    },
+    async (input) => jsonResult(await listDebts(userId, input))
+  );
+
+  server.registerTool(
+    "mark_debt_repaid",
+    {
+      title: "Mark debt repaid",
+      description: "Record a repayment on one debt. Without amount it settles everything still owed on that row. With amount it is a partial payment: the row stays open with a smaller remaining until the payments add up, then it becomes settled. The amount cannot exceed the row's remaining. When one payment covers several debts to the same creditor, decide the split with the user (oldest first unless told otherwise) and call this once per row. The money leaves the account you pass (a name from list_accounts) or the default account. This is not an expense: it only lowers that account's balance and never changes summaries or budgets. Fails if the row is already settled.",
+      inputSchema: markDebtRepaidSchema
+    },
+    async (input) => jsonResult(await repayDebt(userId, input.id, { account: input.account, date: input.date, amount: input.amount }))
+  );
+
+  server.registerTool(
+    "update_debt",
+    {
+      title: "Update debt",
+      description: "Correct a debt. Only supply what should change. Amount and account can only change while it is still open, and the amount must stay above what is already paid; creditor, date, and notes can change anytime.",
+      inputSchema: updateDebtSchema
+    },
+    async (input) => jsonResult(await updateDebt(userId, input.id, {
+      creditor: input.creditor,
+      amount: input.amount,
+      account: input.account,
+      date: input.date,
+      notes: input.notes
+    }))
+  );
+
+  server.registerTool(
+    "delete_debt",
+    {
+      title: "Delete debt",
+      description: "Delete one debt by id, open or settled, together with its repayments. The balances it moved go back to what they were before it was recorded.",
+      inputSchema: deleteDebtSchema,
+      annotations: { destructiveHint: true }
+    },
+    async (input) => jsonResult(await deleteDebt(userId, input.id))
   );
 
   server.registerTool(

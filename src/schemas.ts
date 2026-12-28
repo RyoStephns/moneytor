@@ -267,3 +267,39 @@ export const updateReceivableSchema = {
 export const deleteReceivableSchema = {
   id: z.number().int().positive().describe("ID of the receivable to delete.")
 };
+
+export const addDebtSchema = {
+  creditor: z.string().min(1).max(120).describe("Who the user owes the money to, as the user names them, for example Budi or Bank X."),
+  amount: z.number().positive().describe("Amount borrowed, as a positive number."),
+  account: z.string().max(120).optional().describe("Account the borrowed money arrived in, exactly as listed by list_accounts. Omit to use the default account."),
+  date: z.string().optional().describe("ISO date or datetime. Date-only values are treated as local day start. Omit for now."),
+  notes: z.string().max(1000).optional().describe("Optional note, for example what it was for.")
+};
+
+export const listDebtsSchema = {
+  status: z.enum(["open", "settled", "all"]).default("open").describe("open = not repaid yet (default), settled = fully repaid."),
+  creditor: z.string().max(120).optional().describe("Only this person or lender."),
+  account: z.string().max(120).optional().describe("Only debts that arrived in, or were repaid from, this account."),
+  limit: z.number().int().positive().max(500).default(100),
+  offset: z.number().int().min(0).default(0)
+};
+
+export const markDebtRepaidSchema = {
+  id: z.number().int().positive().describe("ID of the debt that was repaid."),
+  amount: z.number().positive().optional().describe("How much was repaid on this debt, as a positive number. Omit to settle everything still owed on it. Must not exceed its remaining amount."),
+  account: z.string().max(120).optional().describe("Account the repayment was paid from, exactly as listed by list_accounts. Omit to use the default account."),
+  date: z.string().optional().describe("When it was repaid. ISO date or datetime. Omit for now.")
+};
+
+export const updateDebtSchema = {
+  id: z.number().int().positive().describe("ID of the debt to change."),
+  creditor: z.string().min(1).max(120).optional(),
+  amount: z.number().positive().optional().describe("Only while it is still open."),
+  account: z.string().max(120).optional().describe("Account the money arrived in. Only while it is still open."),
+  date: z.string().optional().describe("ISO date or datetime the money was borrowed."),
+  notes: z.string().max(1000).nullable().optional().describe("New note, or null to clear it. Omit to leave unchanged.")
+};
+
+export const deleteDebtSchema = {
+  id: z.number().int().positive().describe("ID of the debt to delete.")
+};

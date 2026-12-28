@@ -1037,6 +1037,8 @@ const ACCOUNT_BALANCE_SQL = `(
   + COALESCE((SELECT SUM(amount) FROM account_adjustments WHERE account_id = accounts.id AND user_id = accounts.user_id), 0)
   - COALESCE((SELECT SUM(amount) FROM receivables WHERE account_id = accounts.id AND user_id = accounts.user_id), 0)
   + COALESCE((SELECT SUM(amount) FROM receivable_payments WHERE account_id = accounts.id AND user_id = accounts.user_id), 0)
+  + COALESCE((SELECT SUM(amount) FROM debts WHERE account_id = accounts.id AND user_id = accounts.user_id), 0)
+  - COALESCE((SELECT SUM(amount) FROM debt_payments WHERE account_id = accounts.id AND user_id = accounts.user_id), 0)
 )`;
 
 export type AccountWithBalance = Account & { balance: number };
@@ -1159,9 +1161,11 @@ export async function removeAccount(userId: number, name: string): Promise<{ acc
           (SELECT COUNT(*) FROM transfers WHERE user_id = ? AND (from_account_id = ? OR to_account_id = ?)) +
           (SELECT COUNT(*) FROM account_adjustments WHERE user_id = ? AND account_id = ?) +
           (SELECT COUNT(*) FROM receivables WHERE user_id = ? AND (account_id = ? OR settled_account_id = ?)) +
-          (SELECT COUNT(*) FROM receivable_payments WHERE user_id = ? AND account_id = ?) AS used
+          (SELECT COUNT(*) FROM receivable_payments WHERE user_id = ? AND account_id = ?) +
+          (SELECT COUNT(*) FROM debts WHERE user_id = ? AND account_id = ?) +
+          (SELECT COUNT(*) FROM debt_payments WHERE user_id = ? AND account_id = ?) AS used
       `,
-      [userId, acc.id, userId, acc.id, acc.id, userId, acc.id, userId, acc.id, acc.id, userId, acc.id]
+      [userId, acc.id, userId, acc.id, acc.id, userId, acc.id, userId, acc.id, acc.id, userId, acc.id, userId, acc.id, userId, acc.id]
     );
 
     const hasHistory = Number(used[0].used) > 0;
@@ -1640,5 +1644,239 @@ export async function updateReceivable(userId: number, id: number, input: Update
 
 export async function deleteReceivable(userId: number, id: number): Promise<{ deleted: boolean; id: number }> {
   const [result] = await pool.execute<mysql.ResultSetHeader>(`DELETE FROM receivables WHERE id = ? AND user_id = ?`, [id, userId]);
+  return { deleted: result.affectedRows > 0, id };
+}
+
+// Debts: money the user borrowed and owes back. Mirror of receivables: the money
+// arrives in an account (balance up), repayments leave it (balance down), and none
+// of it is income or expense, so reports ignore it.
+
+export type DebtPayment = {
+  amount: number;
+  account: string;
+  paid_at: string;
+};
+
+export type Debt = {
+  id: number;
+  creditor: string;
+  amount: number;
+  paid: number;
+  remaining: number;
+  account: string;
+  occurred_at: string;
+  notes: string | null;
+  status: ReceivableStatus;
+  settled_at: string | null;
+  payments: DebtPayment[];
+  created_at: string;
+};
+
+export type DebtInput = {
+  creditor: string;
+  amount: number;
+  account?: string;
+  date?: string;
+  notes?: string;
+};
+
+export type UpdateDebtInput = {
+  creditor?: string;
+  amount?: number;
+  account?: string;
+  date?: string;
+  notes?: string | null;
+};
+
+export type DebtFilters = {
+  status?: ReceivableStatus | "all";
+  creditor?: string;
+  account?: string;
+  limit?: number;
+  offset?: number;
+};
+
+const DEBT_PAID_SQL = "COALESCE((SELECT SUM(p.amount) FROM debt_payments p WHERE p.debt_id = d.id), 0)";
+const DEBT_COLS =
+  `d.id, d.creditor, d.amount, ${DEBT_PAID_SQL} AS paid, a.name AS account, d.occurred_at, d.notes, d.status, d.settled_at, d.created_at`;
+const DEBT_FROM = "FROM debts d JOIN accounts a ON a.id = d.account_id AND a.user_id = d.user_id";
+
+function mapDebt(row: mysql.RowDataPacket): Debt {
+  const amount = Number(row.amount);
+  const paid = Number(row.paid);
+  return {
+    id: Number(row.id),
+    creditor: String(row.creditor),
+    amount,
+    paid: round2(paid),
+    remaining: round2(amount - paid),
+    account: String(row.account),
+    occurred_at: iso(row.occurred_at),
+    notes: row.notes,
+    status: row.status,
+    settled_at: row.settled_at === null ? null : iso(row.settled_at),
+    payments: [],
+    created_at: iso(row.created_at),
+  };
+}
+
+async function attachDebtPayments(userId: number, debts: Debt[]): Promise<Debt[]> {
+  if (debts.length === 0) return debts;
+  const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+    `SELECT p.debt_id, p.amount, p.paid_at, a.name AS account
+     FROM debt_payments p JOIN accounts a ON a.id = p.account_id AND a.user_id = p.user_id
+     WHERE p.user_id = ? AND p.debt_id IN (${debts.map(() => "?").join(", ")})
+     ORDER BY p.paid_at, p.id`,
+    [userId, ...debts.map((d) => d.id)]
+  );
+  const byId = new Map(debts.map((d) => [d.id, d]));
+  for (const p of rows) {
+    byId.get(Number(p.debt_id))?.payments.push({
+      amount: Number(p.amount),
+      account: String(p.account),
+      paid_at: iso(p.paid_at),
+    });
+  }
+  return debts;
+}
+
+async function getDebt(userId: number, id: number): Promise<Debt> {
+  const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+    `SELECT ${DEBT_COLS} ${DEBT_FROM} WHERE d.id = ? AND d.user_id = ? LIMIT 1`,
+    [id, userId]
+  );
+  if (rows.length === 0) throw new Error(`Debt not found: ${id}`);
+  return (await attachDebtPayments(userId, [mapDebt(rows[0])]))[0];
+}
+
+export async function createDebt(userId: number, input: DebtInput): Promise<Debt> {
+  if (!(input.amount > 0)) throw new Error("Debt amount must be greater than zero.");
+  const wanted = input.account?.trim();
+  const accountId = wanted ? await accountIdByName(userId, wanted) : await defaultAccountId(userId);
+  if (!accountId) throw new Error("No account that received the money. Pass an account, or add one with add_account.");
+
+  const [res] = await pool.execute<mysql.ResultSetHeader>(
+    `INSERT INTO debts (user_id, creditor, amount, account_id, occurred_at, notes) VALUES (?, ?, ?, ?, ?, ?)`,
+    [userId, input.creditor.trim(), input.amount, accountId, parseInputDate(input.date), input.notes ?? null]
+  );
+  return getDebt(userId, res.insertId);
+}
+
+// Records one repayment. No amount means "everything still owed on this row".
+export async function repayDebt(
+  userId: number,
+  id: number,
+  input: { account?: string; date?: string; amount?: number }
+): Promise<Debt> {
+  const wanted = input.account?.trim();
+  const accountId = wanted ? await accountIdByName(userId, wanted) : await defaultAccountId(userId);
+  if (!accountId) throw new Error("No account to pay from. Pass an account, or set a default with set_default_account.");
+  if (input.amount !== undefined && !(input.amount > 0)) throw new Error("Payment amount must be greater than zero.");
+  const paidAt = parseInputDate(input.date);
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.execute<mysql.RowDataPacket[]>(
+      `SELECT amount, creditor, status FROM debts WHERE id = ? AND user_id = ? FOR UPDATE`,
+      [id, userId]
+    );
+    if (rows.length === 0) throw new Error(`Debt not found: ${id}`);
+    const debt = rows[0];
+    if (debt.status === "settled") throw new Error(`Debt ${id} (${debt.creditor}) is already settled.`);
+
+    const [sum] = await conn.execute<mysql.RowDataPacket[]>(
+      `SELECT COALESCE(SUM(amount), 0) AS paid FROM debt_payments WHERE debt_id = ? AND user_id = ?`,
+      [id, userId]
+    );
+    const remainingCents = cents(Number(debt.amount)) - cents(Number(sum[0].paid));
+    const payCents = input.amount === undefined ? remainingCents : cents(input.amount);
+    if (payCents > remainingCents) {
+      throw new Error(
+        `Debt ${id} (${debt.creditor}) only has ${round2(remainingCents / 100)} left to pay, but ${round2(payCents / 100)} was given.`
+      );
+    }
+
+    await conn.execute(
+      `INSERT INTO debt_payments (user_id, debt_id, amount, account_id, paid_at) VALUES (?, ?, ?, ?, ?)`,
+      [userId, id, payCents / 100, accountId, paidAt]
+    );
+    if (payCents === remainingCents) {
+      await conn.execute(`UPDATE debts SET status = 'settled', settled_at = ? WHERE id = ? AND user_id = ?`, [paidAt, id, userId]);
+    }
+    await conn.commit();
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
+  }
+  return getDebt(userId, id);
+}
+
+export async function listDebts(userId: number, filters: DebtFilters) {
+  const clauses: string[] = ["d.user_id = ?"];
+  const params: SqlParam[] = [userId];
+
+  addClause(clauses, params, "d.creditor = ?", filters.creditor?.trim());
+  if (filters.account) {
+    clauses.push(
+      "(a.name = ? OR EXISTS (SELECT 1 FROM debt_payments fp JOIN accounts fa ON fa.id = fp.account_id AND fa.user_id = fp.user_id WHERE fp.debt_id = d.id AND fa.name = ?))"
+    );
+    params.push(filters.account, filters.account);
+  }
+  const baseWhere = clauses.join(" AND ");
+
+  const status = filters.status ?? "open";
+  const listWhere = status === "all" ? baseWhere : `${baseWhere} AND d.status = '${status}'`;
+  const limit = filters.limit ?? 100;
+  const offset = filters.offset ?? 0;
+
+  const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+    `SELECT ${DEBT_COLS} ${DEBT_FROM} WHERE ${listWhere} ORDER BY d.occurred_at DESC, d.id DESC LIMIT ${limit} OFFSET ${offset}`,
+    params
+  );
+
+  const [owed] = await pool.execute<mysql.RowDataPacket[]>(
+    `SELECT d.creditor, COUNT(*) AS n, SUM(d.amount - ${DEBT_PAID_SQL}) AS total ${DEBT_FROM} WHERE ${baseWhere} AND d.status = 'open' GROUP BY d.creditor ORDER BY total DESC`,
+    params
+  );
+  const byCreditor = owed.map((o) => ({ creditor: String(o.creditor), count: Number(o.n), total: round2(Number(o.total)) }));
+
+  return {
+    debts: await attachDebtPayments(userId, rows.map(mapDebt)),
+    outstanding_total: round2(byCreditor.reduce((s, c) => s + c.total, 0)),
+    outstanding_by_creditor: byCreditor,
+  };
+}
+
+export async function updateDebt(userId: number, id: number, input: UpdateDebtInput): Promise<Debt> {
+  const debt = await getDebt(userId, id);
+  const moneyChange = input.amount !== undefined || input.account !== undefined;
+  if (moneyChange && debt.status === "settled") {
+    throw new Error(`Debt ${id} is already settled. Only creditor, date and notes can change now.`);
+  }
+  if (input.amount !== undefined && !(input.amount > 0)) throw new Error("Debt amount must be greater than zero.");
+  if (input.amount !== undefined && cents(input.amount) <= cents(debt.paid)) {
+    throw new Error(`Debt ${id} already has ${debt.paid} paid, so its amount must stay above that. To close it, pay the rest with mark_debt_repaid.`);
+  }
+
+  const updates: string[] = [];
+  const params: SqlParam[] = [];
+  addUpdate(updates, params, "creditor", input.creditor?.trim());
+  addUpdate(updates, params, "amount", input.amount);
+  addUpdate(updates, params, "account_id", input.account ? await accountIdByName(userId, input.account) : undefined);
+  addUpdate(updates, params, "occurred_at", input.date ? parseInputDate(input.date) : undefined);
+  addUpdate(updates, params, "notes", input.notes);
+
+  if (updates.length === 0) return debt;
+
+  params.push(id, userId);
+  await pool.execute(`UPDATE debts SET ${updates.join(", ")} WHERE id = ? AND user_id = ?`, params);
+  return getDebt(userId, id);
+}
+
+export async function deleteDebt(userId: number, id: number): Promise<{ deleted: boolean; id: number }> {
+  const [result] = await pool.execute<mysql.ResultSetHeader>(`DELETE FROM debts WHERE id = ? AND user_id = ?`, [id, userId]);
   return { deleted: result.affectedRows > 0, id };
 }
